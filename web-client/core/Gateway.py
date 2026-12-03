@@ -496,7 +496,10 @@ class GatewayBase(Gateway):
         cache = await get_cache()
         editing = self.session.get("app").get("builder")
         use_cahe = True
-        memc = await cache.get("client", f"{url}.{path_value}")
+        # what is sent to the source: url, user path, header names (the
+        # secret is read by the backend from global params, not here)
+        key = f"{url}.{path_value}.{header_key}.{header_value_key}"
+        memc = await cache.get("client", key)
         if memc and not editing and use_cahe:
             logger.info(f"get_remote_data_select -> CACHE {url}")
             return copy.copy(memc)
@@ -510,8 +513,8 @@ class GatewayBase(Gateway):
         }
         res = await self.get_remote_object(local_url, params=params)
         data = res.get("content").get("data")
-        await cache.clear("client", f"{url}.{path_value}")
-        await cache.set("client", f"{url}.{path_value}", data, expire=30)
+        # clear with the prefix wiped every cached list: set overwrites
+        await cache.set("client", key, data, expire=30)
         return copy.copy(data)
 
     async def get_resource_schema_select(self, type, select):

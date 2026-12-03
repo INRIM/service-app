@@ -23,8 +23,32 @@
 
 <script type="text/javascript">
     $.fn.dataTable.ext.errMode = 'none';
+    {% if base_query is not none %}
+    // base query of the linked search area: a single, already filtered
+    // request
+    let {{ tab_id }}_query = (function () {
+        let q = {{ base_query | tojson }};
+        try {
+            if (typeof q === 'string' || q instanceof String) {
+                q = JSON.parse(JSON.stringify(eval("(" + q + ")")));
+            }
+        } catch (e) {
+            // empty or invalid query: the table starts unfiltered
+            q = {};
+        }
+        if (!q || Object.keys(q).length === 0) {
+            return {};
+        }
+        if (!q.hasOwnProperty("$and")) {
+            q = {"$and": [q]};
+        }
+        return q;
+    })();
+    let {{ tab_id }}_query_from_fs = Object.keys({{ tab_id }}_query).length > 0;
+    {% else %}
     let {{ tab_id }}_query = {};
     let {{ tab_id }}_query_from_fs = false;
+    {% endif %}
     let {{ tab_id }}_url_action_copy = "{{ url_action_copy }}";
     let {{ tab_id }}_url_action_remove = "{{ url_action_remove }}";
 

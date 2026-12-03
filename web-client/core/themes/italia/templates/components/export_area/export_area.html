@@ -60,7 +60,12 @@
         let query_b = {}
         {% if search_id %}
             if (filter) {
-                query_b = $('#{{ search_id }}_qbuilder').queryBuilder('getMongo');
+                if (window["{{ search_id }}_base_query"] !== undefined) {
+                    // hidden search area: its base query
+                    query_b = window["{{ search_id }}_base_query"];
+                } else {
+                    query_b = $('#{{ search_id }}_qbuilder').queryBuilder('getMongo');
+                }
                 if (query_b == null) {
                     query_b = {};
                 }

@@ -22,9 +22,12 @@ class RedisBackend:
             )
 
     async def get(self, prefix_code: str, key: str) -> Any:
-        if await self.redis.exists(f"{prefix_code}:{key}") == 0:
+        # single read: with exists + get the key could expire in between and
+        # decode(None) raised TypeError
+        value = await self.redis.get(f"{prefix_code}:{key}")
+        if value is None:
             return False
-        return self.coder.decode(await self.redis.get(f"{prefix_code}:{key}"))
+        return self.coder.decode(value)
 
     async def set(
         self, prefix_code: str, key: str, value: Any, expire: int = 60
