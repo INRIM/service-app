@@ -243,7 +243,11 @@ class ContentServiceBase(ContentService):
         )
 
         if page.tables:
-            await asyncio.gather(*(self.eval_table(table) for table in page.tables))
+            load_filters = not self.all_search_hidden(page)
+            await asyncio.gather(*(
+                self.eval_table(table, load_filters=load_filters)
+                for table in page.tables
+            ))
 
         await self.eval_search_areas(page)
 
@@ -251,9 +255,175 @@ class ContentServiceBase(ContentService):
 
         return form
 
+    @staticmethod
+    def select_values(component, data):
+        """Values the select shows: the record ones, or the default on a
+        new record; None without record data (e.g. table filters)."""
+        if not data:
+            return None
+        value = component.value
+        values = value if isinstance(value, list) else [value]
+        return [v for v in values if v not in (None, "")]
+
+    @staticmethod
+    def set_options(component, options, values):
+        """Options set on the select; False when they are missing or lack a
+        value: saving would then drop it."""
+        if options is None:
+            return False
+        component.resources = options
+        component.make_resource_list()
+        present = {str(o["value"]) for o in component.raw["data"]["values"]}
+        return all(str(v) in present for v in values or [])
+
+    async def value_options(self, component, values):
+        """Options of the given values only, read from the source without
+        the domain: a value that no longer matches it must still show.
+        None on error."""
+        if not values:
+            return []
+        id_key = component.properties.get("id", "rec_name")
+        params = component.properties.copy()
+        params["domain"] = json.dumps({id_key: {"$in": values}})
+        res = await self.gateway.get_remote_object(
+            f"{self.local_settings.service_url}{component.url}",
+            params=params,
+        )
+        if res.get("status") == "error":
+            return None
+        return res.get("content", {}).get("data", [])[:]
+
+    async def fresh_record_options(self, component, values, options):
+        """Cached options with the record values read again from the source:
+        a value missing from the cache would be lost on save, its label
+        could be stale. None when the source cannot be filtered by value."""
+        if not values:
+            return options
+        if not (
+                component.dataSrc == "url"
+                and component.url == "/models/distinct"
+        ):
+            # set_options falls back to the full list if a value is missing
+            return options
+        fresh_list = await self.value_options(component, values)
+        if fresh_list is None:
+            return None
+        id_key = component.properties.get("id", "rec_name")
+        fresh = {item.get(id_key): item for item in fresh_list}
+        merged = [fresh.pop(item.get(id_key), item) for item in options]
+        return merged + list(fresh.values())
+
+    @staticmethod
+    def select_cache_key(component):
+        """Cache key of the source, shared by the fields reading the same
+        list; None when the list must not be cached: domain, external url
+        (cached by gateway and backend), logic setting the value at render
+        time."""
+        props = component.properties or {}
+        domain = props.get("domain")
+        if domain and domain != "{}":
+            return None
+        if component.dataSrc == "url" and str(component.url).startswith(
+                ("http://", "https://")
+        ):
+            return None
+        for logic in component.raw.get("logic") or []:
+            for action in logic.get("actions") or []:
+                target = str(action.get("value", "")).split("=", 1)[0]
+                if action.get("type") == "value" and target.strip() == "value":
+                    return None
+        return ":".join(
+            str(x) for x in (
+                component.dataSrc, component.url,
+                getattr(component, "resource_id", ""), props.get("model"),
+                props.get("id"), props.get("label"),
+                props.get("compute_label"),
+                # they reshape the list read from the source
+                component.selectValues, component.valueProperty,
+                component.idPath,
+            )
+        )
+
+    async def set_full_options(self, component, values, cache_key=None):
+        """Full list from the source, as without cache."""
+        source_error = False
+        if component.dataSrc in ["resource", "form"]:
+            component.resources = (
+                await self.gateway.get_ext_submission(
+                    component.resource_id,
+                    params=component.properties.copy(),
+                )
+            )
+        elif component.dataSrc == "url":
+            if component.idPath:
+                component.path_value = self.session.get(
+                    component.idPath, component.idPath
+                )
+
+            if (
+                    "http" not in component.url
+                    and "https" not in component.url
+            ):
+                url = (
+                    f"{self.local_settings.service_url}{component.url}"
+                )
+                res = await self.gateway.get_remote_object(
+                    url, params=component.properties.copy()
+                )
+                if res.get("status") and res.get("status") == "error":
+                    source_error = True
+                    component.resources = [
+                        {
+                            "rec_name": res.get("status"),
+                            "title": res.get("message"),
+                        }
+                    ]
+                else:
+                    component.resources = res.get("content", {}).get(
+                        "data", []
+                    )[:]
+            else:
+                component.resources = (
+                    await self.gateway.get_remote_data_select(
+                        component.url,
+                        component.path_value,
+                        component.header_key,
+                        component.header_value_key,
+                    )
+                )
+            if component.selectValues and component.valueProperty:
+                if isinstance(
+                        component.resources, dict
+                ) and component.resources.get("result"):
+                    tmp_res = component.resources.copy()
+                    component.resources = []
+                    component.resources = tmp_res["result"].get(
+                        component.selectValues
+                    )
+                    component.selected_id = tmp_res["result"].get(
+                        component.valueProperty
+                    )
+            elif component.selectValues and isinstance(
+                    component.resources, dict
+            ):
+                component.resources = component.resources.get(
+                    component.selectValues
+                )
+        if not self.set_options(component, component.resources, values):
+            # same as without cache: the value no longer exists at the source
+            logger.warning(
+                f"{component.key}: values {values} not in the source list")
+        # an error from the source must not be served from the cache to
+        # every form reading it
+        if cache_key and component.raw["data"]["values"] and not source_error:
+            cache = await get_cache()
+            await cache.set(
+                "components_ext_data_src", cache_key, component.resources,
+                expire=800,
+            )
+
     async def eval_data_src_component(self, component, data={}):
         logger.info(f"eval {component.key} - {component.dataSrc}")
-        editing = self.session.get("app").get("builder")
         if component.dataSrc == "custom":
             key = component.data.get("custom")
             dat = data.get(key, [])
@@ -262,102 +432,41 @@ class ContentServiceBase(ContentService):
             component.resources = dat
 
             component.make_resource_list()
-        else:
+            return
+        editing = self.session.get("app").get("builder")
+        values = None if editing else self.select_values(component, data)
+        if values is not None and getattr(component, "is_fixed", False):
+            # the user never picks a value: only the record values options
+            options = await self.value_options(component, values)
+            if self.set_options(component, options, values):
+                return
+            logger.warning(
+                f"{component.key}: values {values} not found, full list")
+            await self.set_full_options(component, values)
+            return
+        cache_key = None if editing else self.select_cache_key(component)
+        if cache_key:
             cache = await get_cache()
-            use_cahe = True
-            if (
-                    component.properties.get("domain")
-                    and not component.properties.get("domain") == "{}"
-            ):
-                use_cahe = False
-            memc = await cache.get(
-                "components_ext_data_src",
-                f"{component.key}:{component.dataSrc}:{component.valueProperty}",
-            )
-            if memc and not editing and use_cahe:
-                logger.info(f"use cache {component.key}  {component.dataSrc}")
-                component.raw = memc
-            else:
-                if component.dataSrc in ["resource", "form"]:
-                    component.resources = (
-                        await self.gateway.get_ext_submission(
-                            component.resource_id,
-                            params=component.properties.copy(),
-                        )
-                    )
-                elif component.dataSrc == "url":
-                    if component.idPath:
-                        component.path_value = self.session.get(
-                            component.idPath, component.idPath
-                        )
-
-                    if (
-                            "http" not in component.url
-                            and "https" not in component.url
-                    ):
-                        url = (
-                            f"{self.local_settings.service_url}{component.url}"
-                        )
-                        res = await self.gateway.get_remote_object(
-                            url, params=component.properties.copy()
-                        )
-                        if res.get("status") and res.get("status") == "error":
-                            component.resources = [
-                                {
-                                    "rec_name": res.get("status"),
-                                    "title": res.get("message"),
-                                }
-                            ]
-                        else:
-                            component.resources = res.get("content", {}).get(
-                                "data", []
-                            )[:]
-                    else:
-                        component.resources = (
-                            await self.gateway.get_remote_data_select(
-                                component.url,
-                                component.path_value,
-                                component.header_key,
-                                component.header_value_key,
-                            )
-                        )
-                    if component.selectValues and component.valueProperty:
-                        if isinstance(
-                                component.resources, dict
-                        ) and component.resources.get("result"):
-                            tmp_res = component.resources.copy()
-                            component.resources = []
-                            component.resources = tmp_res["result"].get(
-                                component.selectValues
-                            )
-                            component.selected_id = tmp_res["result"].get(
-                                component.valueProperty
-                            )
-                    elif component.selectValues and isinstance(
-                            component.resources, dict
-                    ):
-                        component.resources = component.resources.get(
-                            component.selectValues
-                        )
-                component.make_resource_list()
-                if component.raw["data"]["values"]:
-                    await cache.clear(
-                        "components_ext_data_src",
-                        f"{component.key}:{component.dataSrc}:{component.valueProperty}",
-                    )
-                    await cache.set(
-                        "components_ext_data_src",
-                        f"{component.key}:{component.dataSrc}:{component.valueProperty}",
-                        component.raw,
-                        expire=800
-                    )  # 8
+            memc = await cache.get("components_ext_data_src", cache_key)
+            if memc:
+                logger.info(f"use cache {component.key} {component.dataSrc}")
+                options = await self.fresh_record_options(
+                    component, values, memc
+                )
+                if self.set_options(component, options, values):
+                    return
+        await self.set_full_options(component, values, cache_key)
 
     async def eval_data_src_componentes(
             self, components_ext_data_src, data={}
     ):
         if components_ext_data_src:
-            for component in components_ext_data_src:
-                await self.eval_data_src_component(component, data=data)
+            # each component only writes itself: backend calls can run
+            # concurrently
+            await asyncio.gather(*[
+                self.eval_data_src_component(component, data=data)
+                for component in components_ext_data_src
+            ])
 
     async def create_folder(self, base_upload, model_data, sub_folder=""):
         form_upload = f"{base_upload}/{model_data}"
@@ -589,11 +698,16 @@ class ContentServiceBase(ContentService):
         )
 
         if page.tables:
-            await asyncio.gather(
-                *(self.eval_table(table, parent=page.rec_name) for table in page.tables)
-            )
+            load_filters = not self.all_search_hidden(page)
+            await asyncio.gather(*(
+                self.eval_table(
+                    table, parent=page.rec_name, load_filters=load_filters
+                )
+                for table in page.tables
+            ))
 
         await self.eval_search_areas(page)
+        self.redraw_search_tables(page)
 
         resp = await page.render_change_components(self)
 
@@ -641,11 +755,16 @@ class ContentServiceBase(ContentService):
         )
 
         if page.tables:
-            await asyncio.gather(
-                *(self.eval_table(table, parent=page.rec_name) for table in page.tables)
-            )
+            load_filters = not self.all_search_hidden(page)
+            await asyncio.gather(*(
+                self.eval_table(
+                    table, parent=page.rec_name, load_filters=load_filters
+                )
+                for table in page.tables
+            ))
 
         await self.eval_search_areas(page)
+        self.redraw_search_tables(page)
 
         resp = await page.render_change_field_components(self, field)
 
@@ -809,12 +928,64 @@ class ContentServiceBase(ContentService):
                     }
                 )
 
+    @staticmethod
+    def all_search_hidden(widget) -> bool:
+        """All search areas hidden, or none at all: filters, with the options
+        of every select of the row form, are not needed."""
+        return all(s.is_hidden_search for s in widget.search_areas)
+
+    async def eval_hidden_search_query(self, widget):
+        """Hidden search areas: only the base query, which the filtered table
+        uses from its first request."""
+        for search_area in widget.search_areas:
+            search_area.query = await self.eval_search_area_query(
+                search_area.model, search_area.query
+            )
+            search_area.hidden_search = True
+            search_area.filters = []
+            await self.eval_base_query(search_area)
+
+    @staticmethod
+    async def eval_base_query(search_area):
+        """Final query of a search area: it may come from its logic, applied
+        at render time, so compute it the same way."""
+        cfg = await run_in_threadpool(
+            lambda: search_area.compute_logic_and_condition()
+        )
+        search_area.base_query = cfg.get("query", search_area.query)
+
+    async def start_search_tables(self, widget, tables):
+        """A table linked to a search area starts with its base query: a
+        single, already filtered request. A visible search area then only
+        sets its rules, without drawing the table again."""
+        for search_area in widget.search_areas:
+            hidden = getattr(search_area, "hidden_search", False)
+            if not hidden and search_area.object != "table":
+                continue
+            for table in tables:
+                if table.key != search_area.object_id:
+                    continue
+                if not hidden:
+                    await self.eval_base_query(search_area)
+                search_area.table_started = True
+                table.base_query = search_area.base_query
+
+    @staticmethod
+    def redraw_search_tables(widget):
+        """Change of a field: the tables are already on the page with the old
+        query, so the redrawn search areas draw them again."""
+        for search_area in widget.search_areas:
+            search_area.table_started = False
+
     async def eval_search_areas(self, widget):
-        if widget.search_areas:
+        if widget.search_areas and self.all_search_hidden(widget):
+            await self.eval_hidden_search_query(widget)
+        elif widget.search_areas:
             await asyncio.gather(
                 *(self.eval_search_area_filter(widget, search_area) for search_area in
                   widget.search_areas)
             )
+        await self.start_search_tables(widget, getattr(widget, "tables", []))
 
     async def eval_search_area_query_filters(self, table, search_area):
         query = await self.eval_search_area_query(
@@ -858,7 +1029,10 @@ class ContentServiceBase(ContentService):
               search_area in
               widget.search_areas))
 
-    async def eval_table(self, table, widget=None, parent="", content={}):
+    async def eval_table(
+            self, table, widget=None, parent="", content={},
+            load_filters=True
+    ):
         logger.info(f" table --> {table.model}")
         if not content:
             logger.info(
@@ -877,17 +1051,27 @@ class ContentServiceBase(ContentService):
             disabled=False,
         )
         await run_in_threadpool(lambda: table_config.init_table())
-        await self.eval_data_src_componentes(
-            table_config.components_ext_data_src
-        )
         table.columns = table_config.columns.copy()
         table.hide_rec_name = table_config.rec_name_is_meta
         table.meta_keys = table_config.columns_meta_list[:]
         table.form_columns = table_config.form_columns.copy()
         table.filters = table_config.filters[:]
         table.parent = parent
+        if widget:
+            load_filters = not self.all_search_hidden(widget)
+        if not load_filters:
+            # the table select options are only needed by the search area
+            # filters
+            if widget:
+                await self.eval_hidden_search_query(widget)
+                await self.start_search_tables(widget, [table])
+            return
+        await self.eval_data_src_componentes(
+            table_config.components_ext_data_src
+        )
         if widget and widget.search_areas:
             await  self.eval_search_areas_table(widget, table)
+            await self.start_search_tables(widget, [table])
 
     async def eval_search_area_query(self, model, query_prop):
         logger.info(f"eval_search_area_query {model}")

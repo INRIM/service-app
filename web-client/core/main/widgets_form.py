@@ -288,7 +288,10 @@ class FormIoWidgetBase(FormIoWidget, PageWidget):
             if comp:
                 cfg = comp.compute_logic_and_condition()
                 if comp in self.components_ext_data_src:
-                    await content_service.eval_data_src_component(comp)
+                    # with the record data, so its values keep their options
+                    await content_service.eval_data_src_component(
+                        comp, data=self.builder.main.form_data
+                    )
                     cfg = comp.compute_logic_and_condition()
                 list_res.append(
                     {"value": comp.make_html(cfg), "selector": "#" + comp.key}
@@ -322,7 +325,10 @@ class FormIoWidgetBase(FormIoWidget, PageWidget):
             if comp:
                 cfg = comp.compute_logic_and_condition()
                 if comp in self.components_ext_data_src:
-                    await content_service.eval_data_src_component(comp)
+                    # with the record data, so its values keep their options
+                    await content_service.eval_data_src_component(
+                        comp, data=self.builder.main.form_data
+                    )
                     cfg = comp.compute_logic_and_condition()
                 list_res.append(
                     {"value": comp.make_html(cfg), "selector": "#" + comp.key}

@@ -45,6 +45,39 @@
                 </div>
             {% endif %}
         </div>
+        {% if hidden_search %}
+        <script type="text/javascript">
+            // hidden search area: no query builder; the table already starts
+            // with the base query, kept available for the export
+            window["{{ key }}_base_query"] = (function () {
+                let q = {{ query | tojson }};
+                try {
+                    if (typeof q === 'string' || q instanceof String) {
+                        q = JSON.parse(JSON.stringify(eval("(" + q + ")")));
+                    }
+                } catch (e) {
+                    // empty or invalid query: the table starts unfiltered
+                    q = {};
+                }
+                if (!q || Object.keys(q).length === 0) {
+                    return {};
+                }
+                if (!q.hasOwnProperty("$and")) {
+                    q = {"$and": [q]};
+                }
+                return q;
+            })();
+            {% if object == 'table' and object_id and not table_started %}
+            $(document).ready(function () {
+                if ($.fn.dataTable.isDataTable('#{{ object_id }}')) {
+                    {{ object_id }}_query = window["{{ key }}_base_query"];
+                    {{ object_id }}_query_from_fs = Object.keys({{ object_id }}_query).length > 0;
+                    $('#{{ object_id }}').DataTable().draw(false);
+                }
+            });
+            {% endif %}
+        </script>
+        {% else %}
         <script type="text/javascript">
 
             let utils{{ key }} = $.fn.queryBuilder.constructor.utils;
@@ -219,7 +252,9 @@
                 }
                 if (!(Object.keys(basequery_{{ key }}).length === 0)) {
                     $('#{{ key }}_qbuilder').queryBuilder('setRulesFromMongo', basequery_{{ key }});
+                    {% if not table_started %}
                     search_data_{{ key }}();
+                    {% endif %}
                 }
             });
 
@@ -290,5 +325,6 @@
             });
 
         </script>
+        {% endif %}
     </div>
 </div>

@@ -21,6 +21,16 @@ from .DateEngine import DateEngine
 logger = logging.getLogger(__name__)
 
 
+def has_conditional(raw) -> bool:
+    """Visibility condition set; the builder also saves an empty one as the
+    string '""'."""
+    conditional = raw.get("conditional") or {}
+    rule = conditional.get("json")
+    if isinstance(rule, str) and rule.strip() in ("", '""', "''"):
+        rule = None
+    return bool(rule) or conditional.get("show") not in (None, "")
+
+
 class CustomComponent:
     def __init__(self, raw, builder, **kwargs):
         # TODO or provide the Builder object?
@@ -892,6 +902,20 @@ class selectComponent(CustomComponent):
         res = data.copy()
         res[self.key] = val
         return res.copy()
+
+    @property
+    def is_fixed(self):
+        """Select with options from /models/distinct the user never picks:
+        readonly, disabled, or hidden with no condition that could show it,
+        and no logic that could make it editable. The option of the record
+        value is enough."""
+        if not (self.dataSrc == "url" and self.url == "/models/distinct"):
+            return False
+        if self.raw.get("logic"):
+            return False
+        if self.readonly or self.raw.get("disabled"):
+            return True
+        return bool(self.raw.get("hidden")) and not has_conditional(self.raw)
 
     def get_filter_object(self):
         self.search_object["values"] = self.values
@@ -1900,6 +1924,9 @@ class tableComponent(CustomComponent):
         )
 
         cfg["tab_id"] = self.key
+        # table filtered by a hidden search area: it starts with its query,
+        # without a first unfiltered request
+        cfg["base_query"] = getattr(self, "base_query", None)
         cfg["cols"] = [val for key, val in self.columns.items()]
         cfg["tab_responsive"] = self.responsive
         cfg["full_width"] = True
@@ -2050,6 +2077,21 @@ class wellComponent(CustomComponent):
                 return True
         return False
 
+    @property
+    def is_hidden_search(self):
+        """Hidden search area that no logic can show: its logic only sets
+        the query (value actions on query)."""
+        if not self.raw.get("hidden"):
+            return False
+        if has_conditional(self.raw):
+            return False
+        for logic in self.raw.get("logic") or []:
+            for action in logic.get("actions") or []:
+                target = str(action.get("value", "")).split("=", 1)[0]
+                if action.get("type") != "value" or target.strip() != "query":
+                    return False
+        return True
+
     def init_search_area(self):
         self.component_tmp = self.properties.get("type")
         self.object = self.properties.get("object", False)
@@ -2079,6 +2121,8 @@ class wellComponent(CustomComponent):
             cfg["object_id"] = self.object_id
             cfg["filters"] = self.filters
             cfg["query"] = self.query
+            cfg["hidden_search"] = getattr(self, "hidden_search", False)
+            cfg["table_started"] = getattr(self, "table_started", False)
 
         if self.export_area:
             cfg["search_id"] = self.search_id
