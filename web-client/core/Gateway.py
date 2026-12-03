@@ -24,6 +24,11 @@ logger = logging.getLogger(__name__)
 
 TTL_CLIENT_CACHE = 60
 
+
+def mask_token(token) -> str:
+    """Token in logs: only a short prefix, never the credential."""
+    return f"{str(token)[:4]}..." if token else ""
+
 class Gateway(PluginBase):
     plugins = []
 
@@ -131,7 +136,7 @@ class GatewayBase(Gateway):
                 "x-remote-user", ""
             )
 
-        logger.debug(f"complete token: {self.token} is Api {self.is_api}")
+        logger.debug(f"complete token: {mask_token(self.token)} is Api {self.is_api}")
 
     async def load_post_request_data(self):
         await self.get_session()
@@ -433,7 +438,7 @@ class GatewayBase(Gateway):
             memc = await cache.get("client_session", self.token)
             if memc:
                 self.session_in_cache = True
-                logger.info(f"get_session -> CACHE {self.token}")
+                logger.info(f"get_session -> CACHE {mask_token(self.token)}")
                 self.session = copy.copy(memc)
                 return copy.copy(memc)
 
@@ -549,7 +554,7 @@ class GatewayBase(Gateway):
                     # Pulisce la cache di sessione se viene abilitata la builder_mode
                     # in modo da permettere di salvarla con gli attributi corretti
                     if "/builder_mode" in self.request.scope["path"]:
-                        logger.info(f"builder_mode - clear session {self.token}")
+                        logger.info(f"builder_mode - clear session {mask_token(self.token)}")
                         await cache.clear(key=f"client_session:{self.token}")
                         self.session_in_cache = False
                     # Salva la sessione in cache se non esiste
@@ -573,7 +578,7 @@ class GatewayBase(Gateway):
         if "/logout" in self.request.scope["path"]:
             # Se la sessione esiste in cache viene eliminata
             if self.session_in_cache:
-                logger.info(f"LOGOUT - clear session {self.token}")
+                logger.info(f"LOGOUT - clear session {mask_token(self.token)}")
                 await cache.clear(key=f"client_session:{self.token}")
                 self.session_in_cache = False
 
@@ -619,7 +624,8 @@ class GatewayBase(Gateway):
 
         # logger.info(f" request headers   {self.headers}")
         logger.debug(
-            f"get_remote_object --> {url} cookies {cookies} self.headers {self.headers}")
+            f"get_remote_object --> {url} cookies {list(cookies)} "
+            f"self.headers {list(self.headers)}")
 
         async with httpx.AsyncClient(timeout=None) as client:
             res = await client.get(
@@ -639,7 +645,7 @@ class GatewayBase(Gateway):
                 self.is_api = False
             self.remote_req_id = req_id
             logger.debug(
-                f"SUCCESS --> {url}  req_id={req_id}  token={self.token} "
+                f"SUCCESS --> {url}  req_id={req_id}  token={mask_token(self.token)} "
             )
             result = res.json()
             return result.copy()
